@@ -460,7 +460,7 @@
   }, 200);
   setInterval(function(){ if (document.hidden) return; var cb = document.getElementById('callBtns'); if (cb) cb.style.display = $('#stop').style.display === 'block' ? 'flex' : 'none'; }, 400);
   // 📴 電話を切る：電話を切って、ここまでの録音をいつもどおり保存する（話せたときと同じ）
-  $('#hangOnly').onclick = function(){ hangup(); $('#stop').click(); };
+  $('#hangOnly').onclick = function(){ try { hangup(); } catch(x) {} $('#stop').click(); };
   // 🔁 SMSなしで切って、すぐ2回目：不在だけ記録して（SMSは送らない）、10秒ほどで2回目をかける
   $('#again2NoSms').onclick = function(){
     var who = { tel: tel, name: name }; hangup(); ringStop(); listening = false;
@@ -665,8 +665,8 @@
   $('#longNo').onclick = function(){ closeLong(); try { hangup(); } catch(x) {} $('#stop').click(); };   // 11/13：終わった → 電話も切る
 
   $('#stop').onclick = function(){
-    ringStop();
-    if (longOpen) closeLong();
+    try { ringStop(); } catch(x) {}
+    try { if (longOpen) closeLong(); } catch(x) {}
     listening = false;
     try { rec && rec.stop(); } catch(x) {}
     clearInterval(iv);
@@ -710,7 +710,10 @@
       };
       fr.readAsDataURL(blob);
     };
-    media.stop();
+    // 11/25 社長指示（切るボタンが効かず「呼び出し中」のまま固まる）：録音がもう止まっていると onstop が来ないので、必ず1回は保存と画面の片付けをする
+    var _h = media.onstop, _fired = false; media.onstop = function(){ if (_fired) return; _fired = true; return _h.apply(this, arguments); };
+    try { if (media.state !== 'inactive') media.stop(); else media.onstop(); } catch(x) { try { media.onstop(); } catch(y) { resetMain(); } }
+    setTimeout(function(){ if (!_fired) { try { media.onstop(); } catch(x) { resetMain(); } } }, 4000);
   };
 
   /* 呼び出し中の表示：発信してから相手が出るまで（ブラウザからは通話の状態が見えないので、秒数と次の操作を出しておく）。
