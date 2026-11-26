@@ -686,7 +686,7 @@
     var connSec = CONN_AT && SPLIT ? (CONN_AT - SPLIT.t0) / 1000 : 0;
     if (SPLIT) SPLIT.connSec = connSec;          // この通話の人と聞き取りを、ここで固定する（このあと次の人に進んでも混ざらない）
     var why = STOP_WHY; STOP_WHY = '';
-    if (!CONN_AT && why !== 'talk') {                            // 11/26 社長指示：つながっていない電話は、録音も文字起こしも保存しない
+    if (!CONN_AT && why !== 'talk' && Date.now() - t0 < 45000) {   // 45秒以上続いた電話は、念のため保存する（声の判定が外れても録音を失わない）                            // 11/26 社長指示：つながっていない電話は、録音も文字起こしも保存しない
       try { if (media && media.state !== 'inactive') { media.onstop = null; media.stop(); } } catch(x) {}
       try { if (mediaC && mediaC.state !== 'inactive') { mediaC.onstop = null; mediaC.stop(); } } catch(x) {} mediaC = null;
       try { if (stream && stream !== MIC_KEEP) stream.getTracks().forEach(function(t){ t.stop(); }); } catch(x) {}
@@ -811,6 +811,7 @@
     var cd = card(who); cd.st('📵 2回目も不在として記録しています…');
     send({ type: 'call_discard', tel: who.tel });
     send({ type: 'second_done', tel: who.tel, name: who.name });
+    if (!(typeof AUTO !== 'undefined' && AUTO.on)) send({ type: 'next_dial', tel: who.tel });   // 11/26 社長指示：2タップ目で「切る→次の人へ→そのまま発信」まで
     rpc('二回目終わり', [who.tel, who.name]).then(function(r){ cd.st('✅ 2回目も不在で記録しました（今日' + (r && r.set || 1) + 'セット目おわり）'); cd.done(); })
       .catch(function(e){ cd.st('⚠ 記録できませんでした：' + e.message); });
   };
