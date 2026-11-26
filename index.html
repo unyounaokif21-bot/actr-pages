@@ -228,7 +228,7 @@
     // 11/26 社長指示：録音は「電話がつながってから」。呼び出し中・つながらなかった分は保存も文字起こしもしない
     try { chunksC = []; var ty = (media && media.mimeType) || ''; mediaC = new MediaRecorder(stream, ty ? { mimeType: ty, audioBitsPerSecond: 32000 } : undefined); mediaC.ondataavailable = function(e){ if (e.data && e.data.size) chunksC.push(e.data); }; mediaC.start(5000); } catch(x) { mediaC = null; }
   }
-  var mediaC = null, chunksC = [], STOP_WHY = '';
+  var mediaC = null, chunksC = [], STOP_WHY = '', CONN_BYTEXT = false;
 
   function startRecognition(){
     if (!SR) { $('#state').textContent = 'このブラウザでは聞き取りが使えません（録音だけ行います）。Chromeで開いてください。'; return; }
@@ -355,7 +355,7 @@
     media.ondataavailable = function(e){ if (e.data && e.data.size) chunks.push(e.data); };
     media.start(5000);
     try { if (EAR && CLOUD_TR && sysStream && sysStream.getAudioTracks().length) splitStart(micStream, new MediaStream(sysStream.getAudioTracks()), name); } catch(x) { SPLIT = null; }
-    CONN_AT = 0; preFull = ''; full = ''; $('#recLbl').textContent = '呼び出し中（相手が出たら「✅ 相手が出た」）';
+    CONN_AT = 0; CONN_BYTEXT = false; preFull = ''; full = ''; $('#recLbl').textContent = '呼び出し中（相手が出たら「✅ 相手が出た」）';
     startRecognition();
     t0 = Date.now();
     nextCheck = LONG_SEC;
@@ -461,6 +461,8 @@
     if (!inCall || CONN_AT || (typeof AUTO !== 'undefined' && AUTO.on)) { MAN.on = false; return; }
     if (!MAN.on) { MAN.on = true; MAN.t = Date.now(); MAN.v = 0; MAN.warned = false; try { autoListen(); } catch(x) {} }
     try { if (autoVoiced()) MAN.v += 200; } catch(x) {}
+    // 11/26 社長指示（田中さんの通話が保存されなかった）：相手の声の線が無音でも、聞き取りの文字がたまってきたら話している＝つながったとみなす。録音・聞き取りは最初から全部残す
+    try { if (!CONN_AT && String(full || '').replace(/\s/g, '').length > 25) { var keep = full; connMark(); full = preFull + keep; preFull = ''; CONN_BYTEXT = true; } } catch(x) {}
     try { if ((AUTO.steady || 0) > 15 && !MAN.warned) { MAN.warned = true; var rm = document.getElementById('ringMsg'); if (rm) rm.insertAdjacentHTML('afterbegin', '<div style="color:#C62828;font-weight:900;margin-bottom:4px">⚠ Macから「ゴー」という雑音や音楽が流れています（YouTubeなど）。止めてください。相手の声の聞き分けと録音のじゃまになります</div>'); } } catch(x) {}
     if (MAN.v >= 1500) { try { connMark(); } catch(x) {} MAN.on = false; }
   }, 200);
@@ -686,7 +688,7 @@
     var connSec = CONN_AT && SPLIT ? (CONN_AT - SPLIT.t0) / 1000 : 0;
     if (SPLIT) SPLIT.connSec = connSec;          // この通話の人と聞き取りを、ここで固定する（このあと次の人に進んでも混ざらない）
     var why = STOP_WHY; STOP_WHY = '';
-    if (!CONN_AT && why !== 'talk' && Date.now() - t0 < 45000) {   // 45秒以上続いた電話は、念のため保存する（声の判定が外れても録音を失わない）                            // 11/26 社長指示：つながっていない電話は、録音も文字起こしも保存しない
+    if (!CONN_AT && why !== 'talk' && Date.now() - t0 < 45000 && String(preFull + full).replace(/\s/g, '').length < 25) {   // 聞き取りの文字がある電話は捨てない   // 45秒以上続いた電話は、念のため保存する（声の判定が外れても録音を失わない）                            // 11/26 社長指示：つながっていない電話は、録音も文字起こしも保存しない
       try { if (media && media.state !== 'inactive') { media.onstop = null; media.stop(); } } catch(x) {}
       try { if (mediaC && mediaC.state !== 'inactive') { mediaC.onstop = null; mediaC.stop(); } } catch(x) {} mediaC = null;
       try { if (stream && stream !== MIC_KEEP) stream.getTracks().forEach(function(t){ t.stop(); }); } catch(x) {}
@@ -695,7 +697,7 @@
       $('#state').innerHTML = '📵 相手の声が聞こえなかったので、<b>録音は保存していません</b>（つながっていない電話は残しません）。話せていたのに保存されなかったときは、次から緑の「✅ 話せた」で切ってください。';
       return;
     }
-    var connAt0 = CONN_AT, useC = !!(mediaC && CONN_AT);
+    var connAt0 = CONN_AT, useC = !!(mediaC && CONN_AT && !CONN_BYTEXT);   // 文字で「つながった」と分かったときは、最初からの録音を使う
     var splitP = SPLIT ? splitStop() : null;                     // 話者別の録音は、マイクを止める前に締める
     media.onstop = async function(){
       if (useC) { await new Promise(function(ok){ try { if (mediaC.state === 'inactive') return ok(); mediaC.onstop = function(){ ok(); }; mediaC.stop(); } catch(x) { ok(); } setTimeout(ok, 3000); }); if (chunksC.length) { chunks = chunksC; } }   // 11/26：つながってからの録音だけを保存する
