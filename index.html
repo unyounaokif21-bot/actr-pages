@@ -224,7 +224,11 @@
   /* 11/9 社長指示：相手が出てから聞き取り・要約を始める。「✅ 相手が出た」（オートなら出たと判定したとき）で CONN_AT を決める。
      それまでの聞き取りは preFull に置いておき、押し忘れたまま話して終わったときだけ使う */
   var CONN_AT = 0, preFull = '';
-  function connMark(){ if (CONN_AT || !listening) return; CONN_AT = Date.now(); preFull = full; full = ''; $('#live').textContent = ''; $('#recLbl').textContent = '録音・聞き取り中（相手が出てから）'; }
+  function connMark(){ if (CONN_AT || !listening) return; CONN_AT = Date.now(); preFull = full; full = ''; $('#live').textContent = ''; $('#recLbl').textContent = '🔴 録音中（相手が出てから）';
+    // 11/26 社長指示：録音は「電話がつながってから」。呼び出し中・つながらなかった分は保存も文字起こしもしない
+    try { chunksC = []; var ty = (media && media.mimeType) || ''; mediaC = new MediaRecorder(stream, ty ? { mimeType: ty, audioBitsPerSecond: 32000 } : undefined); mediaC.ondataavailable = function(e){ if (e.data && e.data.size) chunksC.push(e.data); }; mediaC.start(5000); } catch(x) { mediaC = null; }
+  }
+  var mediaC = null, chunksC = [], STOP_WHY = '';
 
   function startRecognition(){
     if (!SR) { $('#state').textContent = 'このブラウザでは聞き取りが使えません（録音だけ行います）。Chromeで開いてください。'; return; }
@@ -388,6 +392,7 @@
           sp.recs = sp.recs.filter(function(x){ return x !== r; });
           var loud = peak > (who === 'me' ? 0.08 : 0.02); if (sp.on) seg();   // 11/9 社長指示：自分のマイクは近くの大きな声だけ（隣の人の声を拾わない）
           if (!loud || !parts.length) return;                // 無音の区切りは送らない
+          if (!CONN_AT) return;                              // 11/26：つながる前（呼び出し中）の区切りは送らない
           var blob = new Blob(parts, { type: r.mimeType || type || 'audio/webm' });
           sp.queue = sp.queue.then(function(){
             return new Promise(function(ok){ var fr = new FileReader(); fr.onload = function(){ ok(String(fr.result).split(',')[1]); }; fr.readAsDataURL(blob); })
@@ -454,13 +459,14 @@
   setInterval(function(){
     var inCall = $('#stop').style.display === 'block';
     if (!inCall || CONN_AT || (typeof AUTO !== 'undefined' && AUTO.on)) { MAN.on = false; return; }
-    if (!MAN.on) { MAN.on = true; MAN.t = Date.now(); MAN.v = 0; try { autoListen(); } catch(x) {} }
+    if (!MAN.on) { MAN.on = true; MAN.t = Date.now(); MAN.v = 0; MAN.warned = false; try { autoListen(); } catch(x) {} }
     try { if (autoVoiced()) MAN.v += 200; } catch(x) {}
+    try { if ((AUTO.steady || 0) > 15 && !MAN.warned) { MAN.warned = true; var rm = document.getElementById('ringMsg'); if (rm) rm.insertAdjacentHTML('afterbegin', '<div style="color:#C62828;font-weight:900;margin-bottom:4px">⚠ Macから「ゴー」という雑音や音楽が流れています（YouTubeなど）。止めてください。相手の声の聞き分けと録音のじゃまになります</div>'); } } catch(x) {}
     if (MAN.v >= 1500) { try { connMark(); } catch(x) {} MAN.on = false; }
   }, 200);
   setInterval(function(){ if (document.hidden) return; var cb = document.getElementById('callBtns'); if (cb) cb.style.display = $('#stop').style.display === 'block' ? 'flex' : 'none'; }, 400);
   // 📴 電話を切る：電話を切って、ここまでの録音をいつもどおり保存する（話せたときと同じ）
-  $('#hangOnly').onclick = function(){ try { hangup(); } catch(x) {} $('#stop').click(); };
+  $('#hangOnly').onclick = function(){ try { hangup(); } catch(x) {} STOP_WHY = 'hang'; $('#stop').click(); };
   // 🔁 SMSなしで切って、すぐ2回目：不在だけ記録して（SMSは送らない）、10秒ほどで2回目をかける
   $('#again2NoSms').onclick = function(){
     var who = { tel: tel, name: name }; hangup(); ringStop(); listening = false;
@@ -481,7 +487,7 @@
     if (SECOND === tel) { $('#no2').click(); return; }
     $('#noans').click();
   };
-  $('#oneTalk').onclick = function(){ var who = { tel: tel, name: name }; hangup(); $('#stop').click(); setTimeout(function(){ oneCheck(who, true); }, 25000); };
+  $('#oneTalk').onclick = function(){ var who = { tel: tel, name: name }; hangup(); STOP_WHY = 'talk'; $('#stop').click(); setTimeout(function(){ oneCheck(who, true); }, 25000); };
   /* 前の人の登録内容を見せる。OK で閉じる。違っていたら声で直す（進捗メモに「訂正」を足す） */
   function oneCheck(who, talked){
     var box = document.createElement('div');
@@ -560,16 +566,21 @@
   /* 相手の声らしい音（呼び出し音＝400Hzあたりの一定の音は数えない）が合わせて1.5秒以上あったら「出た」 */
   function autoListen(){
     try { AUTO.ctx && AUTO.ctx.close(); } catch(x) {}
-    AUTO.voice = 0; if (!sysLiveNow()) return;
+    AUTO.voice = 0; AUTO.hist = []; AUTO.steady = 0;
+    var useSys = sysLiveNow(); if (!useSys && !(stream && stream.getAudioTracks().length)) return;   // 11/26：相手の声の線が無い日は、マイクで聞く（スピーカーから出る相手の声）
     AUTO.ctx = new (window.AudioContext || window.webkitAudioContext)();
-    var src = AUTO.ctx.createMediaStreamSource(new MediaStream(sysStream.getAudioTracks())), an = AUTO.ctx.createAnalyser(); an.fftSize = 2048; src.connect(an); AUTO.an = an;
+    var src = AUTO.ctx.createMediaStreamSource(useSys ? new MediaStream(sysStream.getAudioTracks()) : new MediaStream(stream.getAudioTracks())), an = AUTO.ctx.createAnalyser(); an.fftSize = 2048; src.connect(an); AUTO.an = an;
   }
   function autoVoiced(){
     var an = AUTO.an; if (!an || !AUTO.ctx) return false;
     var f = new Float32Array(an.frequencyBinCount); an.getFloatFrequencyData(f);
     var hz = AUTO.ctx.sampleRate / an.fftSize, tot = 0, tone = 0, voice = 0;
     for (var i = 1; i < f.length; i++) { var p = Math.pow(10, f[i] / 10), fr = i * hz; tot += p; if (fr > 350 && fr < 450) tone += p; if (fr > 250 && fr < 3500) voice += p; }
-    return tot > 1e-6 && voice / tot > 0.5 && tone / tot < 0.45 && 10 * Math.log10(tot) > -55;
+    var ok = tot > 1e-6 && voice / tot > 0.5 && tone / tot < 0.45 && 10 * Math.log10(tot) > -55;
+    var h = AUTO.hist || (AUTO.hist = []); h.push(tot); if (h.length > 10) h.shift();   // 11/26：ずっと同じ強さの音（雑音）は声ではない
+    if (ok && h.length >= 8) { var m = h.reduce(function(a, b){ return a + b; }, 0) / h.length, sd = Math.sqrt(h.reduce(function(a, b){ return a + (b - m) * (b - m); }, 0) / h.length); if (m > 0 && sd / m < 0.35) { AUTO.steady = (AUTO.steady || 0) + 1; return false; } }
+    if (ok) AUTO.steady = 0;
+    return ok;
   }
   function autoStep(){                                         // 発信してからの見張り（0.2秒ごと）
     var t0 = Date.now(), second = SECOND === tel; autoListen();
@@ -674,12 +685,25 @@
     var who = { tel: tel, name: name }, trLive = CONN_AT ? full : preFull + full;   // 「相手が出た」を押し忘れたときだけ、全部を使う
     var connSec = CONN_AT && SPLIT ? (CONN_AT - SPLIT.t0) / 1000 : 0;
     if (SPLIT) SPLIT.connSec = connSec;          // この通話の人と聞き取りを、ここで固定する（このあと次の人に進んでも混ざらない）
+    var why = STOP_WHY; STOP_WHY = '';
+    if (!CONN_AT && why !== 'talk') {                            // 11/26 社長指示：つながっていない電話は、録音も文字起こしも保存しない
+      try { if (media && media.state !== 'inactive') { media.onstop = null; media.stop(); } } catch(x) {}
+      try { if (mediaC && mediaC.state !== 'inactive') { mediaC.onstop = null; mediaC.stop(); } } catch(x) {} mediaC = null;
+      try { if (stream && stream !== MIC_KEEP) stream.getTracks().forEach(function(t){ t.stop(); }); } catch(x) {}
+      try { mixCtx && mixCtx.close(); } catch(x) {}
+      resetMain(); send({ type: 'call_discard', tel: who.tel });
+      $('#state').innerHTML = '📵 相手の声が聞こえなかったので、<b>録音は保存していません</b>（つながっていない電話は残しません）。話せていたのに保存されなかったときは、次から緑の「✅ 話せた」で切ってください。';
+      return;
+    }
+    var connAt0 = CONN_AT, useC = !!(mediaC && CONN_AT);
     var splitP = SPLIT ? splitStop() : null;                     // 話者別の録音は、マイクを止める前に締める
     media.onstop = async function(){
+      if (useC) { await new Promise(function(ok){ try { if (mediaC.state === 'inactive') return ok(); mediaC.onstop = function(){ ok(); }; mediaC.stop(); } catch(x) { ok(); } setTimeout(ok, 3000); }); if (chunksC.length) { chunks = chunksC; } }   // 11/26：つながってからの録音だけを保存する
+      mediaC = null;
       [stream, micStream].forEach(function(s){ try { if (s && s !== MIC_KEEP) s.getTracks().forEach(function(t){ t.stop(); }); } catch(x) {} });   // 画面共有（相手の声）は止めずに次の電話でも使う
       try { mixCtx && mixCtx.close(); } catch(x) {}
       var blob = new Blob(chunks, { type: media.mimeType || 'audio/webm' }), useEar = EAR;
-      var secs = Math.round((Date.now() - t0) / 1000);
+      var secs = Math.round((Date.now() - (useC ? connAt0 : t0)) / 1000);   // 11/26：通話時間は、つながってから
       resetMain();
       $('#state').textContent = '通話を保存しています。業務ツールは先に次の人へ進めてOKです（この人の分は下で続けて記録します）。';
       var cd = card(who);
@@ -694,6 +718,7 @@
       var fr = new FileReader();
       fr.onload = function(){
         var b64 = String(fr.result).split(',')[1];
+        if (secs < 15) b64 = '';   // 11/26：15秒未満（すぐ切れた・留守電の案内など）は録音を残さない
         var msg = { type: 'done', tel: who.tel, name: who.name, transcript: tr, audio: b64, mime: blob.type, secs: secs };
         var url = URL.createObjectURL(blob), txt = URL.createObjectURL(new Blob([tr], { type: 'text/plain' }));
         var stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
