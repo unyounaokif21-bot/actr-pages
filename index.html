@@ -229,6 +229,27 @@
     try { chunksC = []; var ty = (media && media.mimeType) || ''; mediaC = new MediaRecorder(stream, ty ? { mimeType: ty, audioBitsPerSecond: 32000 } : undefined); mediaC.ondataavailable = function(e){ if (e.data && e.data.size) chunksC.push(e.data); }; mediaC.start(5000); } catch(x) { mediaC = null; }
   }
   var mediaC = null, chunksC = [], STOP_WHY = '', CONN_BYTEXT = false;
+  /* 12/7 監査：捨ててよいのは「相手の声でつながっておらず、聞き取りの文字もほぼない」録音だけ（文字でつながった通話＝11/26の田中さんの件は保存する） */
+  function notTalked(){ return !CONN_AT && String(preFull + full).replace(/\s/g, '').length < 25; }
+  var SAVING = false, SAVING_T = 0;   // 12/7 監査：前の通話を保存している間は、次の人の録音を始めない（共通の変数を壊さないため）
+  /* 12/7：相手の声でつながっていない録音を、保存も文字起こしもせずに止める（業務ツールが別の人に変わったとき） */
+  function switchAway(){
+    var old = { tel: tel };
+    try { if (longOpen) closeLong(); } catch(x) {}   // 12/7 監査：前の電話の「まだ通話中？」窓が次の人の電話を切らないように
+    try { if (typeof AUTO !== 'undefined') { clearInterval(AUTO.timer); AUTO.timer = null; AUTO.checking = false; } } catch(x) {}
+    try { ringStop(); } catch(x) {}
+    listening = false;
+    try { rec && rec.stop(); } catch(x) {}
+    clearInterval(iv);
+    try { if (media && media.state !== 'inactive') { media.onstop = null; media.stop(); } } catch(x) {}
+    try { if (mediaC && mediaC.state !== 'inactive') { mediaC.onstop = null; mediaC.stop(); } } catch(x) {} mediaC = null;
+    [stream, micStream].forEach(function(st){ try { if (st && st !== MIC_KEEP) st.getTracks().forEach(function(t){ t.stop(); }); } catch(x) {} });
+    try { mixCtx && mixCtx.close(); } catch(x) {}
+    CONN_AT = 0; CONN_BYTEXT = false; full = ''; preFull = ''; chunks = []; chunksC = [];
+    try { resetMain(); } catch(x) {}
+    try { send({ type: 'call_discard', tel: old.tel }); } catch(x) {}
+    $('#state').textContent = '業務ツールが別の人に変わったので、つながっていなかった前の録音は捨てて切り替えました。';
+  }
 
   function startRecognition(){
     if (!SR) { $('#state').textContent = 'このブラウザでは聞き取りが使えません（録音だけ行います）。Chromeで開いてください。'; return; }
@@ -238,7 +259,7 @@
       for (var i = e.resultIndex; i < e.results.length; i++) {
         if (e.results[i].isFinal) fin += e.results[i][0].transcript; else itm += e.results[i][0].transcript;
       }
-      if (fin) { full += fin + '\n'; if (CONN_AT) send({ type: 'heard', text: fin }); }   // 出る前の声は業務ツールの入力欄に入れない
+      if (fin) { LAST_HEARD = Date.now(); full += fin + '\n'; if (CONN_AT) send({ type: 'heard', text: fin }); }   // 出る前の声は業務ツールの入力欄に入れない
       $('#live').textContent = (full + itm).slice(-2000);
       $('#live').scrollTop = 1e9;
     };
@@ -295,6 +316,7 @@
   }
   function toolBridgeOk(){ try { return !!(window.opener && !window.opener.closed && window.opener.BRIDGE_OK); } catch(x) { return false; } }
   $('#start').onclick = async function(){
+    if (SAVING) return;   // 12/7 監査：前の通話を保存している間は押しても何もしない（録音が消えるのを防ぐ）
     // 11/16 社長指示：表示中の人が3分以上前からそのままで、業務ツールから選び直していないときは、別件の通話を前の人の分として記録してしまう事故があったため、ここで必ず確認する
     if (tel && Date.now() - lastWhoAt > 3 * 60 * 1000) {
       var okSame = confirm('いま表示しているのは「' + (name || '（氏名なし）') + '」さん（' + tel.replace(/^(\d{3})(\d{4})(\d+)$/, '$1-$2-$3') + '）です。\n\nこの電話は' + (name || 'この方') + 'さんの通話で合っていますか？\n\n違う場合は「キャンセル」を押して、業務ツールで正しい人を開き直してから、もう一度「開始」を押してください。');
@@ -482,6 +504,7 @@
     setTimeout(function(){ if (tel === who.tel && $('#stop').style.display !== 'block') $('#start').click(); }, 1200);   // 11/16 社長指示：切ってから発信までの待ちを短縮
   };
   $('#one').onclick = function(){
+    if (SAVING) return;   // 12/7 監査：前の通話を保存している間は押しても何もしない（録音が消えるのを防ぐ）
     if (typeof NOANS_BUSY !== 'undefined' && NOANS_BUSY && Date.now() - NOANS_BUSY < 60000) return;
     var inCall = $('#stop').style.display === 'block';
     if (!inCall) { $('#start').click(); return; }
@@ -660,7 +683,9 @@
   if (AUTOMODE_REQ) setTimeout(autoOnFromTool, 50);
 
   /* 長すぎる録音の確認：40分たったら「まだ通話中？」を出し、60秒反応がなければ自動で止める */
-  var LONG_SEC = 40 * 60, nextCheck = LONG_SEC, longOpen = false, longIv = null;
+  // 12/7 社長指示：長い通話は 30分・50分・60分、そのあとは10分ごとに「まだ通話中？」を確認する
+  var LONG_SEC = 30 * 60, nextCheck = LONG_SEC, longOpen = false, longIv = null, LAST_HEARD = 0;
+  function nextLong(s){ var m = Math.floor(s / 60); return (m < 50 ? 50 : m < 60 ? 60 : (Math.floor(m / 10) + 1) * 10) * 60; }
   function askLong(s){
     longOpen = true;
     $('#longMin').textContent = Math.floor(s / 60);
@@ -670,11 +695,16 @@
     try { if (window.Notification && Notification.permission === 'granted') new Notification('録音が' + Math.floor(s / 60) + '分を超えました', { body: 'まだ通話中ですか？' }); } catch(x) {}
     longIv = setInterval(function(){
       left--; $('#longSec').textContent = left;
-      if (left <= 0) { closeLong(); try { hangup(); } catch(x) {} $('#stop').click(); }   // 11/13：止めるときは電話も切る
+      if (left <= 0) {
+        closeLong();
+        // 12/7：返事がなくても、直前まで声が聞こえていたら話し中とみなして続ける（話している最中に電話を切らない）。録音は次の確認まで続ける
+        if (CONN_AT && Date.now() - LAST_HEARD < 90000) { nextCheck = nextLong(Math.floor((Date.now() - t0) / 1000)); return; }
+        try { hangup(); } catch(x) {} $('#stop').click();   // 11/13：止めるときは電話も切る
+      }
     }, 1000);
   }
   function closeLong(){ clearInterval(longIv); $('#longBox').style.display = 'none'; longOpen = false; }
-  $('#longYes').onclick = function(){ closeLong(); nextCheck = Math.floor((Date.now() - t0) / 1000) + 10 * 60; };
+  $('#longYes').onclick = function(){ closeLong(); nextCheck = nextLong(Math.floor((Date.now() - t0) / 1000)); };
   $('#longNo').onclick = function(){ closeLong(); try { hangup(); } catch(x) {} $('#stop').click(); };   // 11/13：終わった → 電話も切る
 
   $('#stop').onclick = function(){
@@ -683,7 +713,7 @@
     listening = false;
     try { rec && rec.stop(); } catch(x) {}
     clearInterval(iv);
-    $('#stop').disabled = true; $('#stop').textContent = '保存しています…';
+    $('#stop').disabled = true; $('#stop').textContent = '保存しています…'; SAVING = true; SAVING_T = Date.now();
     var who = { tel: tel, name: name }, trLive = CONN_AT ? full : preFull + full;   // 「相手が出た」を押し忘れたときだけ、全部を使う
     var connSec = CONN_AT && SPLIT ? (CONN_AT - SPLIT.t0) / 1000 : 0;
     if (SPLIT) SPLIT.connSec = connSec;          // この通話の人と聞き取りを、ここで固定する（このあと次の人に進んでも混ざらない）
@@ -693,7 +723,7 @@
       try { if (mediaC && mediaC.state !== 'inactive') { mediaC.onstop = null; mediaC.stop(); } } catch(x) {} mediaC = null;
       try { if (stream && stream !== MIC_KEEP) stream.getTracks().forEach(function(t){ t.stop(); }); } catch(x) {}
       try { mixCtx && mixCtx.close(); } catch(x) {}
-      resetMain(); send({ type: 'call_discard', tel: who.tel });
+      resetMain(); SAVING = false; send({ type: 'call_discard', tel: who.tel });
       $('#state').innerHTML = '📵 相手の声が聞こえなかったので、<b>録音は保存していません</b>（つながっていない電話は残しません）。話せていたのに保存されなかったときは、次から緑の「✅ 話せた」で切ってください。';
       return;
     }
@@ -706,7 +736,7 @@
       try { mixCtx && mixCtx.close(); } catch(x) {}
       var blob = new Blob(chunks, { type: media.mimeType || 'audio/webm' }), useEar = EAR;
       var secs = Math.round((Date.now() - (useC ? connAt0 : t0)) / 1000);   // 11/26：通話時間は、つながってから
-      resetMain();
+      resetMain(); SAVING = false;
       $('#state').textContent = '通話を保存しています。業務ツールは先に次の人へ進めてOKです（この人の分は下で続けて記録します）。';
       var cd = card(who);
       var tr = trLive;
@@ -721,7 +751,7 @@
       fr.onload = function(){
         var b64 = String(fr.result).split(',')[1];
         if (secs < 15) b64 = '';   // 11/26：15秒未満（すぐ切れた・留守電の案内など）は録音を残さない
-        var msg = { type: 'done', tel: who.tel, name: who.name, transcript: tr, audio: b64, mime: blob.type, secs: secs };
+        var msg = { type: 'done', tel: who.tel, name: who.name, transcript: tr, audio: b64, mime: blob.type, secs: secs, conn: !!connAt0 || why === 'talk' };   // 12/7：本当につながった通話か（業務ツールの「内容を書く」窓に使う）
         var url = URL.createObjectURL(blob), txt = URL.createObjectURL(new Blob([tr], { type: 'text/plain' }));
         var stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
         var dl = '<div><a download="' + stamp + '_' + who.tel + '.webm" href="' + url + '">録音を保存</a>　<a download="' + stamp + '_' + who.tel + '.txt" href="' + txt + '">文字起こしを保存</a></div>';
@@ -802,6 +832,7 @@
   $('#ringNo').onclick = function(){ ringStop(); try { hangup(); } catch(x) {} $('#noans').click(); };   // 11/11 社長指示：押したら電話（Mac・iPhone）も切る
   /* 11/5 社長指示：SMSのあとの2回目も出なかった。録音は捨てて、2回目の記録は裏で。業務ツールはすぐ次の人へ */
   $('#no2').onclick = function(){
+    if (SAVING) return;   // 12/7 監査：前の通話を保存している間は押しても何もしない（録音が消えるのを防ぐ）
     ringStop();
     var who = { tel: tel, name: name };
     listening = false;
@@ -827,6 +858,7 @@
      そのあと、切ってから10秒ほどで自動で2回目をかける（2回目に出なければ、連絡なしで次の人へ） */
   var NOANS_BUSY = 0;   // 11/12 監査：出なかったの記録中（10〜30秒）に二度押し・別の発信が入らないように
   $('#noans').onclick = function(){
+    if (SAVING) return;   // 12/7 監査：前の通話を保存している間は押しても何もしない（録音が消えるのを防ぐ）
     if (NOANS_BUSY && Date.now() - NOANS_BUSY < 60000) return;
     ringStop();
     var who = { tel: tel, name: name };
@@ -894,18 +926,30 @@
   // 業務ツールを読み込み直しても名前がそろうように、こちらから2秒ごとに「今は誰？」と聞く（返事は下の who で受ける）
   setInterval(function(){ try { if (okOrigin && window.opener && !window.opener.closed) window.opener.postMessage({ type: 'whoAsk', tel: tel }, okOrigin); } catch(x) {} }, 2000);
   function whoWarn(t){ var b = document.getElementById('whoWarn'); if (!b) { b = document.createElement('div'); b.id = 'whoWarn'; b.style.cssText = 'margin:6px 0;padding:6px 10px;border-radius:6px;background:#C62828;color:#fff;font-weight:800;font-size:13px;display:none'; var wh = document.getElementById('who'); wh.parentNode.insertBefore(b, wh.nextSibling); } b.style.display = t ? 'block' : 'none'; b.textContent = t || ''; }
-  setInterval(function(){ if (PEND_HASH && !listening) { PEND_HASH = false; window.dispatchEvent(new HashChangeEvent('hashchange')); } }, 500);
+  setInterval(function(){ if (SAVING && Date.now() - SAVING_T > 8000) SAVING = false; if (PEND_HASH && !listening && !SAVING) { PEND_HASH = false; window.dispatchEvent(new HashChangeEvent('hashchange')); } }, 500);
   window.addEventListener('message', function(e){
     if (!okOrigin || e.origin !== okOrigin) return;
     var m = e.data || {}; if (m.type !== 'who') return;
     var t2 = String(m.tel || '').replace(/[^0-9]/g, ''); if (!t2) return;
     if (t2 === tel) { whoWarn(''); if (m.via) via = m.via; if (m.name && m.name !== name && !listening) { name = m.name; $('#who').innerHTML = esc(name) + '<small>' + esc(tel.replace(/^(\d{3})(\d{4})(\d+)$/, '$1-$2-$3')) + '</small>'; } return; }
-    if (listening) { whoWarn('⚠ 業務ツールは ' + (m.name || t2) + 'さんを表示中です。この録音は ' + (name || tel) + 'さんの分として保存します'); return; }
+    if (listening) {
+      // 12/7 社長指示（岩崎さんの名前で40分録音が回り続け、そのあとの鈴木さん・後藤さんの電話まで岩崎さんの分になった）：
+      //   業務ツールが別の人に変わったとき、まだ相手の声でつながっていない録音は捨てて、新しい人に切り替える。
+      //   相手の声でつながった本当の通話は、今までどおりその人の分として保存する（警告だけ）
+      if (notTalked() && Date.now() - t0 > 90000) { switchAway(); }   // 90秒以上たっても相手の声がない（呼び出しはそんなに続かない）＝つながっていない録音
+      else { whoWarn('⚠ 業務ツールは ' + (m.name || t2) + 'さんを表示中です。この録音は ' + (name || tel) + 'さんの分として保存します'); return; }
+    }
     tel = t2; name = m.name || ''; via = m.via || ''; whoWarn(''); lastWhoAt = Date.now();
     $('#who').innerHTML = esc(name || '（氏名なし）') + '<small>' + esc(tel.replace(/^(\d{3})(\d{4})(\d+)$/, '$1-$2-$3')) + '</small>';
   });
   window.addEventListener('hashchange', function(){
-    if (listening) { PEND_HASH = true; return; }
+    if (!listening && SAVING) { PEND_HASH = true; return; }   // 12/7 監査：前の通話の保存が終わってから切り替える
+    if (listening) {
+      var nt = (new URLSearchParams(location.hash.slice(1)).get('tel') || '').replace(/[^0-9]/g, '');
+      if (nt && nt !== tel && notTalked()) switchAway();   // 12/7：別の人の電話が始まった → つながっていない録音は捨てて切り替える
+      else if (nt && nt !== tel) { PEND_HASH = true; STOP_WHY = 'hang'; $('#stop').click(); return; }   // 相手の声でつながっていた通話 → その人の分として保存してから、新しい人へ（PEND_HASHで切り替わる）
+      else { PEND_HASH = true; return; }
+    }
     var q2 = new URLSearchParams(location.hash.slice(1));
     tel = (q2.get('tel') || '').replace(/[^0-9]/g, ''); name = q2.get('name') || ''; via = q2.get('via') || ''; lastWhoAt = tel ? Date.now() : 0;
     $('#who').innerHTML = esc(name || '（氏名なし）') + '<small>' + esc(tel ? tel.replace(/^(\d{3})(\d{4})(\d+)$/, '$1-$2-$3') : '電話番号なし') + '</small>';
