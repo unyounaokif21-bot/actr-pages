@@ -195,7 +195,11 @@
     if (m && viaTool({ cmd: 'dial', tel: m[1] })) return;
     if (/^actrcall:\/\/hangup/.test(url) && viaTool({ cmd: 'hangup' })) return;
     var sm = String(url).match(/^shortcuts:\/\/run-shortcut\?name=ACTR_SMS&input=text&text=(.*)$/);
-    if (sm) { try { var pl = JSON.parse(decodeURIComponent(sm[1])); if (viaTool({ cmd: 'sms', to: pl.to, body: pl.body })) return; } catch(x) {} }
+    if (sm) { try { var pl = JSON.parse(decodeURIComponent(sm[1])); if (viaTool({ cmd: 'sms', to: pl.to, body: pl.body })) return; } catch(x) {}
+      // 12/10 社長指示：個人携帯からSMSが出ないように。ショートカット ACTR_SMS には絶対に回さない（業務ツールの受付が開いていないときは送らない）
+      try { alert('SMSは送っていません。業務ツールを開いてから、もう一度押してください。'); } catch(x) {}
+      return; }
+    if (/^shortcuts:/i.test(url)) return;   // 12/10：形が違ってもショートカットは開かない
     var a = document.createElement('a'); a.href = url; document.body.appendChild(a); a.click(); a.remove();
   }
   function esc(t){ return String(t == null ? '' : t).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
