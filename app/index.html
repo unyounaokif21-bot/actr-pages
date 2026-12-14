@@ -22,6 +22,13 @@
   var msg = document.getElementById('msg');
   if (!/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(u)) { msg.textContent = 'このページは、業務ツールの案内リンク（LINEなど）から開いてください。'; return; }
   var qs = new URLSearchParams(location.search); qs.set('raw', '1');
+  // 12/14：通知のリンク（#call=電話番号&at=通知の時刻）。すぐURLから外す（閉じたタブを開き直す・履歴から開くで、またかけないように）
+  var callT = String(h.get('call') || qs.get('call') || '').replace(/[^0-9]/g, ''), callAt = +(h.get('at') || qs.get('at') || 0);
+  var callStale = !!(callAt && Date.now() - callAt > 30 * 60000);   // 30分より前の通知は自動でかけない
+  if (h.get('call') || qs.get('call')) {
+    var sp0 = new URLSearchParams(location.search); ['call', 'at'].forEach(function(k){ h.delete(k); qs.delete(k); sp0.delete(k); });
+    try { history.replaceState(null, '', location.pathname + (String(sp0) ? '?' + sp0 : '') + (String(h) ? '#' + h : '')); } catch (e) {}
+  }
   function shim(EXEC){
     // 11/17 社長指示（携帯版が読み込まない）：携帯では同時の通信を3本までにして、電話の順番・番号検索を先に通す
     //   （携帯は同じ相手への同時接続が少なく、開いた直後の20本以上の呼び出しで詰まって何も出なくなるため）
@@ -45,7 +52,7 @@
           var p0 = key && P[key] && Date.now() - P[key].t < 5000 ? P[key].p : null;
           if (!p0) {
             window.__rpcN = (window.__rpcN || 0) + 1;      // 画面が「処理中」を出すための数
-            var LOG = window.__rpcLog = window.__rpcLog || [], rec = { n: name, t: Date.now() }; LOG.push(rec);
+            var LOG = window.__rpcLog = window.__rpcLog || [], rec = { n: name, t: Date.now() }; LOG.push(rec); if (LOG.length > 600) LOG.splice(0, LOG.length - 400);   // 12/14：8秒ごとの呼び出しでふえ続けないように
             p0 = lim(name, function(){ rec.s = Date.now(); return fetch(EXEC, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ rpc: name, args: args }) }); })
               .then(function(r){ rec.ms = Date.now() - rec.t; return r.json(); });
             p0.then(end, end);
@@ -79,8 +86,57 @@
       b.onclick = function(){ try { window.saveNow && window.saveNow(); window.cloudSave && window.cloudSave('自動'); } catch (e) {} b.textContent = '保存して更新しています…'; setTimeout(function(){ location.reload(); }, 1200); }; document.body.appendChild(b);   // 入力中の内容を保存してから読み直す
     }
   }).catch(function(e){ if (!shown) msg.innerHTML = '読み込めませんでした（' + String(e && e.message || e) + '）。<br><a href="' + u + '">こちらから開く</a>'; }); }
-  if (/<html/i.test(saved)) { shown = true; setTimeout(function(){ render(saved); latest(); }, 0); }
-  else latest();
+  // 12/14 社長指示：通知のリンク（#call=電話番号）で開いたとき。すでに開いている業務ツールのタブがあれば、そのタブに渡して（そのタブでその人を出してかける）、このタブは閉じる。
+  //   無ければこのタブで業務ツールを出す（番号は sessionStorage で画面に渡す）。保存してある画面が古い版（この仕組みが無い）なら、最新を取ってから出す
+  function boot(){
+    if (callT) { try { sessionStorage.setItem('CALL_T', JSON.stringify({ t: callT, stale: callStale, got: Date.now() })); } catch (e) {} }
+    if (/<html/i.test(saved) && !(callT && saved.indexOf('callUrlGo') < 0)) { shown = true; setTimeout(function(){ render(saved); latest(); }, 0); }
+    else latest();
+  }
+  if (!callT) { boot(); return; }
+  // 携帯：この携帯からはかけない（携帯の番号が相手に出るため）。業務ツールも出さず、押したらMacの業務ツールに頼むだけ（リンクの先読みで勝手に頼まないよう、押してから）
+  if (/iPhone|iPad|Android/.test(navigator.userAgent)) {
+    var bs = 'display:block;width:100%;margin:10px 0;padding:14px;font-size:18px;font-weight:900;border-radius:12px;border:0;';
+    msg.innerHTML = '<div style="font-size:18px;font-weight:900">🔔 ' + callT.replace(/^(\d{3})(\d{4})(\d+)$/, '$1-$2-$3') + '</div>'
+      + '<div style="margin-top:6px">この携帯からはかけません（携帯の番号が相手に出るため）。<b>Macの業務ツール</b>でかけます。</div>'
+      + '<button type="button" id="cmGo" style="' + bs + 'background:#2E7D32;color:#fff">🖥 Macでかける</button>'
+      + '<div id="cmOut" style="font-weight:800;font-size:16px"></div>'
+      + '<button type="button" id="cmOpen" style="' + bs + 'background:#fff;color:#12212B;border:1px solid #999;font-weight:700;font-size:15px">この携帯で業務ツールを見る（かけない）</button>';
+    var out = document.getElementById('cmOut'), say = function(t, c){ out.style.color = c || '#C62828'; out.innerHTML = t; };
+    var ask = function(force){
+      say('Macに頼んでいます…', '#1565C0');
+      fetch(u, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ rpc: '電話をMacに頼む', args: [callT, !!force] }) })
+        .then(function(r){ return r.json(); }).then(function(j){
+          var r = j && j.ok ? (j.v || {}) : { ok: false, msg: j && j.e }, nm = String(r.name || callT).replace(/[<>&]/g, '');
+          if (!r.ok) { say('⚠ ' + String(r.msg || '頼めませんでした').replace(/[<>&]/g, '') + '（かけていません）'); return; }
+          if (r.queued) { document.getElementById('cmGo').style.display = 'none'; say('✅ Macの業務ツールで ' + nm + 'さんにかけます（数秒〜1分ほど）。Macで話してください', '#2E7D32'); return; }
+          if (r.idle) { var g = document.getElementById('cmGo'); g.textContent = '🖥 それでもMacでかける'; g.onclick = function(){ ask(true); }; say('Macの業務ツールが20分以上さわられていません。いまMacの前にいるときだけ押してください', '#B26A00'); return; }
+          say('⚠ Macの業務ツールが開いていないので、かけていません。Macで業務ツールを開いてから、もう一度押してください');
+        }).catch(function(e){ say('⚠ 頼めませんでした（' + String(e && e.message || e).replace(/[<>&]/g, '') + '）。かけていません'); });
+    };
+    document.getElementById('cmGo').onclick = function(){ ask(false); };
+    document.getElementById('cmOpen').onclick = function(){ callT = ''; msg.textContent = '業務ツールを読み込んでいます…'; boot(); };
+    return;
+  }
+  if (typeof BroadcastChannel === 'undefined') { boot(); return; }
+  var ch, id = Date.now() + '_' + Math.random().toString(36).slice(2), best = null, done = false;
+  try { ch = new BroadcastChannel('actr_callurl'); } catch (e) { boot(); return; }
+  msg.textContent = '開いている業務ツールを探しています…';
+  ch.onmessage = function(e){
+    var m = e.data || {}; if (m.id !== id) return;
+    if (m.type === 'here' && m.ready && (!best || m.score > best.score)) best = m;
+    if (m.type === 'took' && !done) {
+      done = true; ch.close();
+      msg.innerHTML = '✅ 開いている業務ツールのタブに渡しました（' + callT + '）。<b>業務ツールのタブを見てください</b>（かかっていなければ、そこの「📞 かける」を押します）。<br>このタブは3秒後に自動で閉じます';
+      setTimeout(function(){ try { window.close(); } catch (x) {} }, 3000);
+    }
+  };
+  ch.postMessage({ type: 'ask', id: id });
+  setTimeout(function(){
+    if (!best) { done = true; ch.close(); boot(); return; }
+    ch.postMessage({ type: 'go', id: id, tab: best.tab, tel: callT, stale: callStale });
+    setTimeout(function(){ if (!done) { done = true; ch.close(); boot(); } }, 2500);   // 受け取りの返事が無ければ、このタブで出す（同じ番号は60秒に1回なので二重にはかからない）
+  }, 700);
 })();
 </script>
 </body>
