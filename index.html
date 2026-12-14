@@ -183,7 +183,7 @@
     var d = document.createElement('div'); d.className = 'pc'; d.dataset.tel = who.tel;
     d.innerHTML = '<div class="hd"><b>' + esc(who.name || '（氏名なし）') + '</b><span class="st"></span></div><div class="bd"></div>';
     $('#pend').insertBefore(d, $('#pend').firstChild); pendCount();
-    return { el: d, st: function(t){ d.querySelector('.st').textContent = t; }, bd: d.querySelector('.bd'), done: function(){ setTimeout(function(){ d.remove(); pendCount(); }, 4000); } };
+    return { el: d, st: function(t){ d.querySelector('.st').textContent = t; }, bd: d.querySelector('.bd'), done: function(){ if (d.dataset.keep) return; setTimeout(function(){ if (d.dataset.keep) return; d.remove(); pendCount(); }, 4000); } };   // 12/14：SMSの結果待ち・失敗のカードは消さない（keep）
   }
   /* 電話・ショートカットを開く。ページは離れないので、このあと3秒は「このサイトを離れますか？」を出さない */
   var EXT_UNTIL = 0;
@@ -228,6 +228,10 @@
   /* 11/9 社長指示：相手が出てから聞き取り・要約を始める。「✅ 相手が出た」（オートなら出たと判定したとき）で CONN_AT を決める。
      それまでの聞き取りは preFull に置いておき、押し忘れたまま話して終わったときだけ使う */
   var CONN_AT = 0, preFull = '';
+  // 12/14 社長指示：留守番電話・自動音声の案内は通話の聞き取りに入れない。自動音声にしか出ない言い回しだけ（本人の「留守電入れました」は消さない）
+  var VM_ANN = /発信音の(あと|後)|ピーという|メッセージをお預かり|お名前とご用件|ただいま電話に出ることができません|おかけになった電話|電波の届かない|電源が入っていない|お呼びしましたが|お出になりません|留守番電話サービス|通話アシスト/;
+  // 12/14 社長指示：Mac内Whisperの文字起こしから自動音声の文を除く（句読点で区切る。区切りがなく長い文は、言い回しの所だけ消して本人の話は残す）
+  function stripVm(t){ return String(t || '').split(/(?<=[。！？!?\n])/).map(function(s){ if (!VM_ANN.test(s)) return s; return s.length <= 80 ? '' : s.replace(new RegExp(VM_ANN.source, 'g'), ''); }).join('').trim(); }
   function connMark(){ if (CONN_AT || !listening) return; CONN_AT = Date.now(); preFull = full; full = ''; $('#live').textContent = ''; $('#recLbl').textContent = '🔴 録音中（相手が出てから）';
     // 11/26 社長指示：録音は「電話がつながってから」。呼び出し中・つながらなかった分は保存も文字起こしもしない
     try { chunksC = []; var ty = (media && media.mimeType) || ''; mediaC = new MediaRecorder(stream, ty ? { mimeType: ty, audioBitsPerSecond: 32000 } : undefined); mediaC.ondataavailable = function(e){ if (e.data && e.data.size) chunksC.push(e.data); }; mediaC.start(5000); } catch(x) { mediaC = null; }
@@ -252,7 +256,11 @@
     CONN_AT = 0; CONN_BYTEXT = false; full = ''; preFull = ''; chunks = []; chunksC = [];
     try { resetMain(); } catch(x) {}
     try { send({ type: 'call_discard', tel: old.tel }); } catch(x) {}
-    $('#state').textContent = '業務ツールが別の人に変わったので、つながっていなかった前の録音は捨てて切り替えました。';
+    // 12/14 社長指示：ここでは hangup() を呼ばない。業務ツールが次の人に発信した直後にここへ来ることがあり（#nodial=1 で来る）、
+    //   ブラウザからはどの電話がつながっているか分からないので、切ると新しい人の電話を切ってしまうため。
+    //   かわりに「📴 切るだけ」を3分間出したままにして、前の電話が残っていればすぐ切れるようにし、はっきり知らせる
+    HANG_OFFER = Date.now(); try { $('#callBtns').style.display = 'flex'; } catch(x) {}
+    $('#state').innerHTML = '業務ツールが別の人に変わったので、つながっていなかった前の録音は捨てて切り替えました。<br><b style="color:#C62828">⚠ 前の電話がまだつながっていたら「📴 切るだけ」を押して切ってください。</b>';
   }
 
   function startRecognition(){
@@ -261,7 +269,9 @@
     rec.onresult = function(e){
       var fin = '', itm = '';
       for (var i = e.resultIndex; i < e.results.length; i++) {
-        if (e.results[i].isFinal) fin += e.results[i][0].transcript; else itm += e.results[i][0].transcript;
+        var tx = e.results[i][0].transcript;
+        if (VM_ANN.test(tx)) continue;   // 12/14 社長指示：留守電・自動音声の案内は full に入れず、業務ツールにも送らない（25字の「つながった」の数えにも入らない）
+        if (e.results[i].isFinal) fin += tx; else itm += tx;
       }
       if (fin) { LAST_HEARD = Date.now(); full += fin + '\n'; if (CONN_AT) send({ type: 'heard', text: fin }); }   // 出る前の声は業務ツールの入力欄に入れない
       $('#live').textContent = (full + itm).slice(-2000);
@@ -319,8 +329,13 @@
     return MIC_KEEP;
   }
   function toolBridgeOk(){ try { return !!(window.opener && !window.opener.closed && window.opener.BRIDGE_OK); } catch(x) { return false; } }
+  /* 12/14 社長指示：発信したらすぐ切るボタンを出す（マイク・BlackHoleの準備を待たない。マイクが使えなくても切るボタンは必ず出す）
+     DIALING＝発信してから録音が始まるまでの時刻。START_GEN＝その間に「切る」が押されたら、録音を始めずにやめるための番号 */
+  var DIALING = 0, START_BUSY = 0, START_GEN = 0, HANG_OFFER = 0;
   $('#start').onclick = async function(){
     if (SAVING) return;   // 12/7 監査：前の通話を保存している間は押しても何もしない（録音が消えるのを防ぐ）
+    if (START_BUSY && Date.now() - START_BUSY < 60000) return;   // 12/14：録音の準備中に二重に始めない（途中で止まっても60秒で解ける）
+    var myGen = ++START_GEN;
     // 11/16 社長指示：表示中の人が3分以上前からそのままで、業務ツールから選び直していないときは、別件の通話を前の人の分として記録してしまう事故があったため、ここで必ず確認する
     if (tel && Date.now() - lastWhoAt > 3 * 60 * 1000) {
       var okSame = confirm('いま表示しているのは「' + (name || '（氏名なし）') + '」さん（' + tel.replace(/^(\d{3})(\d{4})(\d+)$/, '$1-$2-$3') + '）です。\n\nこの電話は' + (name || 'この方') + 'さんの通話で合っていますか？\n\n違う場合は「キャンセル」を押して、業務ツールで正しい人を開き直してから、もう一度「開始」を押してください。');
@@ -328,13 +343,17 @@
       lastWhoAt = Date.now();
     }
     // 11/9：受付の窓があるときは、先にマイクを取ってから発信する（鳴り始めてからだとマイクが取れない）。ないときは、発信を先に（ボタンを押した操作のうちに）
+    START_BUSY = Date.now();
     if (toolBridgeOk() && !micLive()) { try { await micGet(); } catch(x) {} }
+    if (myGen !== START_GEN) return;   // 12/14：マイクを待つ間に「切る」が押された（片付けは dialAbort が済ませている）
     if (tel) { if (NODIAL) { NODIAL = false; } else { rpc('発信した', [tel, name]).catch(function(){}); dialTel(tel, name, function(t){ $('#state').textContent = t; }); } }   // 11/9：ツールの「電話する」から来たときは、ツールが発信済み
+    if (tel) { DIALING = Date.now(); HANG_OFFER = 0; $('#callBtns').style.display = 'flex'; }   // 12/14 社長指示：発信した（ツールが発信済みも）→ すぐ切るボタンを出す
     EAR = $('#earMode').checked;
     if (EAR) { try { if (!micLive()) await micGet(); } catch(x) {} await bhGet(); }   // 11/9：BlackHoleがあれば、それを相手の声にする
     // 11/19 社長指示（スピーカーの日は話者が分かれていなかった）：イヤホンでなくても、BlackHoleがあれば相手の声として別に録って話者を分ける
     //   （音の出口を「複数出力装置」＝Macのスピーカー＋BlackHole にしておくと、相手の声がBlackHoleにも入る）
     if (!EAR) { try { if (!micLive()) await micGet(); } catch(x) {} if (await bhGet()) EAR = true; }
+    if (myGen !== START_GEN) return;   // 12/14 監査：準備の途中で「切る」・人の切り替えがあったら、共有の変数を書き換える前にやめる
     var sysLive = sysAdopt();
     var byHand = !navigator.userActivation || navigator.userActivation.isActive;   // 11/9：自動で始まったとき（ボタンを押していない）は、画面共有の選択窓を出さない（出すとそこで止まる）
     if (EAR && !sysLive && !byHand) { $('#state').innerHTML = '<b style="color:#C62828">⚠ 相手の声を録る準備ができていません。今回は自分の声だけ録ります。</b>業務ツールの「🎧 相手の声の準備」を押しておいてください。'; }
@@ -342,6 +361,7 @@
       try {
         sysStream = await navigator.mediaDevices.getDisplayMedia({ video: { displaySurface: 'monitor' }, audio: { echoCancellation: false, noiseSuppression: false }, systemAudio: 'include', selfBrowserSurface: 'exclude', monitorTypeSurfaces: 'include', surfaceSwitching: 'exclude' });
       } catch (e) { sysStream = null; $('#state').innerHTML = '<b style="color:#C62828">⚠ 相手の声を録る準備（画面の共有）ができていません。今回は自分の声だけ録ります。</b>次の電話の前に、上の「🎧 相手の声を録る準備」を押してください。'; }
+      if (myGen !== START_GEN) return;   // 12/14 監査：画面共有の選択中に「切る」が押された
       if (sysStream && !sysStream.getAudioTracks().length) $('#state').textContent = '⚠「システムの音声も共有」にチェックがありませんでした。相手の声は入りません（自分の声だけ録ります）。';
     }
     PREP = null; var pt = tel;                          // 不在のときのSMSを、発信と同時に用意しておく（押したらすぐ送るため）
@@ -372,7 +392,12 @@
         stream = dest.stream;
       }
     } catch (e) {
-      $('#state').textContent = 'マイクを使えませんでした：' + e.message + '　アドレスバーのマイクのマークから許可してください。';
+      START_BUSY = 0;   // 12/14 社長指示：マイクが使えなくても電話はかかっている。切るボタン（DIALINGのまま）は出し続ける
+      $('#state').innerHTML = 'マイクを使えませんでした：' + esc(e.message) + '　アドレスバーのマイクのマークから許可してください。' + (DIALING ? '<br><b style="color:#C62828">電話はかかっています（録音はしていません）。切るときは「📴 切るだけ」か上の「📴 電話を切る」を押してください。</b>' : '');
+      return;
+    }
+    if (myGen !== START_GEN) {   // 12/14：準備の間に「切る」が押された → 録音は始めない（DIALING などは dialAbort が戻している）
+      try { mixCtx && mixCtx.close(); } catch(x) {}
       return;
     }
     var type = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/webm'].filter(function(t){ return window.MediaRecorder && MediaRecorder.isTypeSupported(t); })[0] || '';
@@ -391,6 +416,7 @@
       $('#clock').textContent = ('0' + Math.floor(s / 60)).slice(-2) + ':' + ('0' + (s % 60)).slice(-2);
     }, 1000);
     $('#start').style.display = 'none'; $('#stop').style.display = 'block'; $('#noans').style.display = 'block'; $('#rec').style.display = 'flex'; $('#aiJobs').style.display = 'block';
+    DIALING = 0; START_BUSY = 0;   // 12/14：ここからは「通話中」（#stop が出ている）として①②③・切るが動く
     $('#state').textContent = (VIA_PHONE && tel ? '📱 iPhoneの発信ページのボタンを押してかけてください。' : '') + '録音・聞き取り中です。聞き取った内容は、業務ツールの入力欄に自動で入ります。';
     send({ type: 'started' });
     ringStart();
@@ -442,11 +468,12 @@
       var gram = function(t){ var g = {}; t = t.replace(/[\s、。！？!?「」]/g, ''); for (var i = 0; i < t.length - 1; i++) g[t.substr(i, 2)] = 1; return g; };
       var sim = function(a, b){ var A = gram(a), B = gram(b), n = 0, m = 0; Object.keys(A).forEach(function(k){ m++; if (B[k]) n++; }); return m ? n / m : 0; };
       // 11/9 社長指示：つながる前（呼び出し中）の話は入れない。相手が最初に話した時刻から始める（自動の案内・留守電の案内は相手の声として数えない）
-      var ann = /お出になりません|留守番電話|電波の届かない|電源が入っていない|おかけになった電話|発信音のあと|お呼びしましたが|ただいま電話に出ることができません/;
-      var firstThem = sp.out.filter(function(x){ return x.who === 'them' && !ann.test(x.text); }).sort(function(a, b){ return a.t - b.t; })[0];
+      var ann = VM_ANN;   // 12/14 社長指示：自動音声の言い回しは1か所（VM_ANN）にまとめた
+      var annThem = function(x){ return ann.test(x.text) || (x.who === 'them' && /留守番電話/.test(x.text)); };   // 12/14 監査：相手側の「留守番電話に接続します」は今まで通り案内として除く（自分側は本人の話なので除かない）
+      var firstThem = sp.out.filter(function(x){ return x.who === 'them' && !annThem(x); }).sort(function(a, b){ return a.t - b.t; })[0];
       if (!firstThem && !sp.connSec) return '';              // 相手が一度も話していない（つながっていない）→ 文字起こしなし（隣の話を要約しない）
       var from = firstThem ? Math.max(firstThem.t - 3, (sp.connSec || 0) - 1) : sp.connSec - 1;   // 相手の声が録れていなくても、「相手が出た」のあとの自分の声は残す   // 「✅ 相手が出た」より前（呼び出し中）は入れない
-      sp.out = sp.out.filter(function(x){ return x.t >= from && !(x.who === 'them' && ann.test(x.text)); });
+      sp.out = sp.out.filter(function(x){ return x.t >= from && !annThem(x); });   // 12/14 社長指示：自動音声は相手・自分（マイクに入った分）の両方から除く
       var them = sp.out.filter(function(x){ return x.who === 'them'; });
       if (!them.length) return '';                            // 11/19：相手の声が1つも録れていない（音の出口がBlackHoleに流れていない）ときは、全部を「香川」にしない。ふつうの文字起こしに戻す
       var lines = sp.out.filter(function(x){                 // 相手の声がマイクにも入った（スピーカーの日）分は、相手側だけ残す
@@ -470,7 +497,15 @@
     var inCall = $('#stop').style.display === 'block', second = SECOND === tel;
     if (!tel) { b.textContent = '業務ツールで人を選んでください'; b.disabled = true; t.style.display = 'none'; return; }
     b.disabled = false;
-    if (!inCall && typeof NOANS_BUSY !== 'undefined' && NOANS_BUSY && Date.now() - NOANS_BUSY < 60000) { b.textContent = '⏳ 不在を記録中…このあと自動で2回目をかけます'; b.disabled = true; b.style.background = '#78909C'; t.style.display = 'none'; return; }
+    // 12/14 社長指示：前の通話の保存中は押しても動かないので、黙って無視せず「保存中…」と出して押せなくする
+    if (SAVING) { b.textContent = '⏳ 保存中…（数秒で押せるようになります）'; b.disabled = true; b.style.background = '#78909C'; t.style.display = 'none'; return; }
+    // 12/14 社長指示：発信してから録音が始まるまで（マイクが使えなかったときも）、①は「電話を切る」になる
+    if (!inCall && DIALING) {
+      t.style.display = 'none';
+      if (Date.now() - DIALING < 1500) { b.textContent = '⏳ 発信しています…'; b.disabled = true; b.style.background = '#78909C'; return; }   // 二度押しで切れないように少しだけ待つ
+      b.textContent = '📴 電話を切る（録音はまだ始まっていません）'; b.style.background = '#C62828'; return;
+    }
+    if (!inCall && typeof NOANS_BUSY !== 'undefined' && NOANS_BUSY && Date.now() - NOANS_BUSY < NOANS_WAIT) { b.textContent = '⏳ 不在を記録中…このあと自動で2回目をかけます'; b.disabled = true; b.style.background = '#78909C'; t.style.display = 'none'; return; }
     if (!inCall) { b.textContent = second ? '② 📞 2回目をかける' : '① 📞 電話する'; b.style.background = '#0E6E66'; t.style.display = 'none'; n.textContent = ''; return; }
     t.style.display = 'block';
     if (second) { b.textContent = '③ 📵 2回目も出なかった → 次の人へ'; b.style.background = '#B26A00'; n.textContent = '出たら緑のボタン（話し終わったら押す）。出なければオレンジを押すと、記録して業務ツールが次の人へ進みます'; }
@@ -478,7 +513,9 @@
   }
   setInterval(function(){ if (!document.hidden) oneDraw(); }, 500);
   // 省エネ：画面が見えていない間は表示の更新を止め、戻ったらすぐ最新にする
-  document.addEventListener('visibilitychange', function(){ if (!document.hidden) { try { oneDraw(); } catch(x) {} try { var cb = document.getElementById('callBtns'); if (cb) cb.style.display = $('#stop').style.display === 'block' ? 'flex' : 'none'; } catch(x) {} } });
+  // 12/14 社長指示：切るボタンは「通話中」だけでなく、発信直後（録音の準備中・マイク失敗）と、別の人に切り替えた直後（前の電話が残っているかも）にも出す
+  function hangShow(){ return $('#stop').style.display === 'block' || !!DIALING || (HANG_OFFER && Date.now() - HANG_OFFER < 3 * 60 * 1000); }
+  document.addEventListener('visibilitychange', function(){ if (!document.hidden) { try { oneDraw(); } catch(x) {} try { var cb = document.getElementById('callBtns'); if (cb) cb.style.display = hangShow() ? 'flex' : 'none'; } catch(x) {} } });
   /* 11/12 監査：「相手が出た」ボタンを隠したので、手動の電話は相手の声で自動で判定する（オートと同じ見張り）。
      出た後だけ業務ツールへ聞き取りを送る。留守電の声でも出た扱いになるが、そのあと「出なかった」を押せば記録は残らない */
   var MAN = { t: 0, v: 0, on: false };
@@ -492,9 +529,24 @@
     try { if ((AUTO.steady || 0) > 15 && !MAN.warned) { MAN.warned = true; var rm = document.getElementById('ringMsg'); if (rm) rm.insertAdjacentHTML('afterbegin', '<div style="color:#C62828;font-weight:900;margin-bottom:4px">⚠ Macから「ゴー」という雑音や音楽が流れています（YouTubeなど）。止めてください。相手の声の聞き分けと録音のじゃまになります</div>'); } } catch(x) {}
     if (MAN.v >= 1500) { try { connMark(); } catch(x) {} MAN.on = false; }
   }, 200);
-  setInterval(function(){ if (document.hidden) return; var cb = document.getElementById('callBtns'); if (cb) cb.style.display = $('#stop').style.display === 'block' ? 'flex' : 'none'; }, 400);
+  setInterval(function(){ if (document.hidden) return; var cb = document.getElementById('callBtns'); if (cb) cb.style.display = hangShow() ? 'flex' : 'none'; }, 400);
   // 📴 電話を切る：電話を切って、ここまでの録音をいつもどおり保存する（話せたときと同じ）
-  $('#hangOnly').onclick = function(){ try { hangup(); } catch(x) {} STOP_WHY = 'hang'; $('#stop').click(); };
+  // 12/14 社長指示：切るはいつでも必ず効く。録音がまだ無い（発信直後・マイク失敗・切り替え直後）ときは切るだけ。保存中は二重に保存しない
+  $('#hangOnly').onclick = function(){
+    try { hangup(); } catch(x) {}
+    if ($('#stop').style.display !== 'block') { dialAbort(); return; }
+    if (SAVING) return;
+    STOP_WHY = 'hang'; $('#stop').click();
+  };
+  // 12/14 監査：録音の準備中・マイク失敗のまま業務ツールが別の人に進んだら、前の準備は止めて（START_GEN）、次の人の①・自動発信が動くようにする
+  function personMoved(){ if (!DIALING && !START_BUSY) return; if (START_BUSY) START_GEN++; DIALING = 0; START_BUSY = 0; HANG_OFFER = Date.now(); }
+  function dialAbort(){
+    var was = DIALING || HANG_OFFER;
+    if (DIALING) START_GEN++;   // 準備中の録音は始めない
+    DIALING = 0; HANG_OFFER = 0; START_BUSY = 0;
+    $('#callBtns').style.display = 'none';
+    if (was) $('#state').textContent = '📴 電話を切りました（録音はしていません）。';
+  }
   // 🔁 SMSなしで切って、すぐ2回目：不在だけ記録して（SMSは送らない）、10秒ほどで2回目をかける
   $('#again2NoSms').onclick = function(){
     var who = { tel: tel, name: name }; hangup(); ringStop(); listening = false;
@@ -508,9 +560,10 @@
     setTimeout(function(){ if (tel === who.tel && $('#stop').style.display !== 'block') $('#start').click(); }, 1200);   // 11/16 社長指示：切ってから発信までの待ちを短縮
   };
   $('#one').onclick = function(){
-    if (SAVING) return;   // 12/7 監査：前の通話を保存している間は押しても何もしない（録音が消えるのを防ぐ）
-    if (typeof NOANS_BUSY !== 'undefined' && NOANS_BUSY && Date.now() - NOANS_BUSY < 60000) return;
+    if (SAVING) return;   // 12/7 監査：前の通話を保存している間は押しても何もしない（録音が消えるのを防ぐ）（12/14：ボタンは「保存中…」で押せない表示）
     var inCall = $('#stop').style.display === 'block';
+    if (!inCall && DIALING) { if (Date.now() - DIALING < 1500) return; try { hangup(); } catch(x) {} dialAbort(); return; }   // 12/14：録音の準備中・マイク失敗のときは①が「切る」
+    if (typeof NOANS_BUSY !== 'undefined' && NOANS_BUSY && Date.now() - NOANS_BUSY < NOANS_WAIT) return;
     if (!inCall) { $('#start').click(); return; }
     hangup();
     if (SECOND === tel) { $('#no2').click(); return; }
@@ -749,7 +802,7 @@
         try { var st2 = await splitP; if (st2.length > 10) tr = st2; } catch (e) { cd.st('話者別の文字起こしに失敗しました（' + e.message + '）。聞き取れた分で送ります。'); }
       } else if (useEar && secs >= 45 && !CLOUD_TR) {          // 相手の声も入った録音を、このMacの中で文字起こし（45秒未満の短い電話はしない）。OpenAIの文字起こしが使えるときは業務ツール側でやるので飛ばす
         cd.st('文字起こししています…（このウィンドウは閉じないでください）');
-        try { var wt = await whisperText(blob); if (wt.length > 10) tr = wt; } catch (e) { cd.st('文字起こしに失敗しました（' + e.message + '）。聞き取れた分だけ送ります。'); }
+        try { var wt = stripVm(await whisperText(blob)); if (wt.length > 10) tr = wt; /* 12/14 社長指示：Whisperのあとでも自動音声の案内を除く */ } catch (e) { cd.st('文字起こしに失敗しました（' + e.message + '）。聞き取れた分だけ送ります。'); }
       }
       var fr = new FileReader();
       fr.onload = function(){
@@ -861,9 +914,10 @@
      ・今日もうSMSかLINEを送った人には送らない ・話が進んでいる人には、これまでの流れに合わせた文 ・公式LINEの人はLINEで
      そのあと、切ってから10秒ほどで自動で2回目をかける（2回目に出なければ、連絡なしで次の人へ） */
   var NOANS_BUSY = 0;   // 11/12 監査：出なかったの記録中（10〜30秒）に二度押し・別の発信が入らないように
+  var NOANS_WAIT = 8000;   // 12/14 社長指示：「不在を記録中…」で最大60秒押せなかった → 記録は裏で続けて、ボタンは長くても8秒で戻す
   $('#noans').onclick = function(){
     if (SAVING) return;   // 12/7 監査：前の通話を保存している間は押しても何もしない（録音が消えるのを防ぐ）
-    if (NOANS_BUSY && Date.now() - NOANS_BUSY < 60000) return;
+    if (NOANS_BUSY && Date.now() - NOANS_BUSY < NOANS_WAIT) return;
     ringStop();
     var who = { tel: tel, name: name };
     listening = false;
@@ -879,7 +933,7 @@
     $('#state').textContent = '📵 ' + (who.name || '') + 'さん：不在を記録しています…（このあと自動で2回目をかけます）';
     var dialed = false;
     var redial = function(){
-      if (dialed) return; dialed = true; NOANS_BUSY = Date.now() - 58000;   // 2回目の発信まで（約1.5秒）押せない
+      if (dialed) return; dialed = true; NOANS_BUSY = Date.now() - NOANS_WAIT + 2000;   // 2回目の発信まで（約1.5秒）押せない
       if (tel !== who.tel || $('#stop').style.display === 'block') return;
       SECOND = who.tel; stepShow('📞 いま：セットの2回目（出なければ、連絡なしで次の人へ）');
       $('#state').textContent = '📞 2回目をかけます（切ってから10秒ほどでかかります）';
@@ -890,12 +944,29 @@
     var smsHand = false;
     var smsOut = function(text){
       var to = String(who.tel).replace(/[^0-9]/g, '');
-      if (viaTool({ cmd: 'sms', to: to, body: text })) {   // Macの受付が受け取ったときだけ「送った」と記録する
-        var tries = 0, rec1 = function(){ rpc('連絡を送った記録', [who.tel, who.name, text]).then(function(x){ if (!(x && x.ok) && ++tries < 3) setTimeout(rec1, 3000); }).catch(function(){ if (++tries < 3) setTimeout(rec1, 3000); }); };
-        rec1(); cd.st('✅ 不在を記録・SMSを送りました');
+      var stEl = cd.el.querySelector('.st'), stSet = function(t, color){ cd.st(t); stEl.style.color = color || ''; stEl.style.fontWeight = color ? '800' : ''; };
+      var tries = 0, rec1 = function(){ rpc('連絡を送った記録', [who.tel, who.name, text]).then(function(x){ if (!(x && x.ok) && ++tries < 3) setTimeout(rec1, 3000); }).catch(function(){ if (++tries < 3) setTimeout(rec1, 3000); }); };
+      // 12/14 社長指示：SMSが本当に送れたか分かるように。受付（helper）の返事 {ok:true} が来るまで「送りました」と出さない。ok:false なら赤で知らせる
+      var sid = 'recsms_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7), opw = null, onDone = null, waitT = null;
+      try { opw = window.opener; onDone = function(e){
+        if (e.origin !== 'http://127.0.0.1:8711') return; var m = e.data || {}; if (m.type !== 'bridge_done' || m.cmd !== 'sms' || m.id !== sid) return;
+        clearTimeout(waitT); try { opw.removeEventListener('message', onDone); } catch(x) {}
+        if (m.ok && !(m.data && m.data.ok === false)) { rec1(); delete cd.el.dataset.keep; stSet('✅ 不在を記録・SMSを送りました'); cd.done(); }
+        else stSet('⚠ SMSを送れませんでした' + (m.data && m.data.msg ? '（' + m.data.msg + '）' : '') + '　電話か業務ツールから送ってください', '#C62828');
+      }; opw.addEventListener('message', onDone); } catch(x) { onDone = null; }   // 受付の返事は業務ツールの窓に届くので、そこで受け取る（同じサイト）
+      if (viaTool({ cmd: 'sms', to: to, body: text, id: sid })) {
+        cd.el.dataset.keep = '1'; stSet('⏳ 不在を記録・SMSを送っています…（Macの受付の返事待ち）', '#B26A00');
+        if (!onDone) { rec1(); stSet('⏳ SMSを受付に渡しました（送れたかはここでは確認できません）', '#B26A00'); }
+        else waitT = setTimeout(function(){   // 受付が30秒たっても返事をしない：送れたか分からない（二重送信を避けるため、送った記録は残す）
+          try { opw.removeEventListener('message', onDone); } catch(x) {}
+          rec1(); stSet('⚠ SMSが送れたか確認できません（Macの受付から返事なし）。メッセージアプリで確かめてください', '#C62828');
+        }, 30000);
       } else {
+        try { onDone && opw.removeEventListener('message', onDone); } catch(x) {}
         // 11/19 社長指示：この端末から送らない（私用携帯の番号から出てしまうため）。Mac（社用携帯）に頼む
-        rpc('SMSを頼む', [who.tel, who.name, text]).then(function(x){ cd.st(x && x.ok ? '✅ 不在を記録・SMSはMac（社用携帯）から1分以内に送ります' : '⚠ SMSを頼めませんでした：' + (x && x.msg || '')); }).catch(function(e){ cd.st('⚠ SMSを頼めませんでした：' + e.message); });
+        // 12/14 社長指示：シート経由は1分ごとに送られるので「送信待ち」と出す（送りましたとは出さない）
+        cd.el.dataset.keep = '1';   // 12/14 監査：返事が遅くても失敗の赤を消さないように、返事が来るまでカードを残す
+        rpc('SMSを頼む', [who.tel, who.name, text]).then(function(x){ if (x && x.ok) { stSet('⏳ 不在を記録・SMS送信待ち（1分以内）', '#B26A00'); delete cd.el.dataset.keep; cd.done(); } else { cd.el.dataset.keep = '1'; stSet('⚠ SMSを送れませんでした：' + (x && x.msg || ''), '#C62828'); } }).catch(function(e){ cd.el.dataset.keep = '1'; stSet('⚠ SMSを送れませんでした：' + e.message, '#C62828'); });
       }
     };
     rpc('不在の連絡', [who.tel, who.name, vmNow]).then(function(r){
@@ -920,11 +991,15 @@
   // 11/11 社長指示：聞き取りと業務ツールの名前を必ずそろえる。通話中に業務ツールが次の人へ進んだら、今の通話が終わった時点で切り替える
   var PEND_HASH = false;
   // 11/11 社長指示：直したのに古い画面のままにならないように。1分ごとに新しい版が出ていないか見て、電話していないときに自動で読み込み直す
-  var PAGE_VER = '20261119-2010';
+  var PAGE_VER = '20261214-1500';
   setInterval(function(){
     if (document.hidden || listening || (typeof AUTO !== 'undefined' && AUTO.on) || document.querySelector('#pend .pc textarea:focus')) return;
     fetch(location.pathname + '?v=' + Date.now(), { cache: 'no-store' }).then(function(r){ return r.text(); }).then(function(t){
-      var m = t.match(/PAGE_VER = '([^']+)'/); if (m && m[1] !== PAGE_VER && !listening) location.reload();
+      var m = t.match(/PAGE_VER = '([^']+)'/); if (m && m[1] !== PAGE_VER && !listening && !DIALING && !START_BUSY && !SAVING && !(HANG_OFFER && Date.now() - HANG_OFFER < 180000)) {   // 12/14 監査：発信直後・マイク失敗・保存中は読み込み直さない（切るボタンが消えるため）
+        // 12/14 社長指示：読み込み直しで #auto=1 が残っていると、前の人の発信・録音が勝手に始まる → 自動で動く印は外してから読み込み直す
+        try { var hq = new URLSearchParams(location.hash.slice(1)); ['auto', 'automode', 'nodial', 'test'].forEach(function(k){ hq.delete(k); }); history.replaceState(null, '', location.pathname + location.search + '#' + hq.toString()); } catch(x) {}
+        location.reload();
+      }
     }).catch(function(){});
   }, 60000);
   // 業務ツールを読み込み直しても名前がそろうように、こちらから2秒ごとに「今は誰？」と聞く（返事は下の who で受ける）
@@ -935,7 +1010,8 @@
     if (!okOrigin || e.origin !== okOrigin) return;
     var m = e.data || {}; if (m.type !== 'who') return;
     var t2 = String(m.tel || '').replace(/[^0-9]/g, ''); if (!t2) return;
-    if (t2 === tel) { whoWarn(''); if (m.via) via = m.via; if (m.name && m.name !== name && !listening) { name = m.name; $('#who').innerHTML = esc(name) + '<small>' + esc(tel.replace(/^(\d{3})(\d{4})(\d+)$/, '$1-$2-$3')) + '</small>'; } return; }
+    if (t2 === tel) { whoWarn(''); lastWhoAt = Date.now();   // 12/14 社長指示：同じ人のままでも、業務ツールが今もこの人を出している＝確認済み（3分で「この人で合っていますか？」が出ないように）
+      if (m.via) via = m.via; if (m.name && m.name !== name && !listening) { name = m.name; $('#who').innerHTML = esc(name) + '<small>' + esc(tel.replace(/^(\d{3})(\d{4})(\d+)$/, '$1-$2-$3')) + '</small>'; } return; }
     if (listening) {
       // 12/7 社長指示（岩崎さんの名前で40分録音が回り続け、そのあとの鈴木さん・後藤さんの電話まで岩崎さんの分になった）：
       //   業務ツールが別の人に変わったとき、まだ相手の声でつながっていない録音は捨てて、新しい人に切り替える。
@@ -944,6 +1020,7 @@
       else { whoWarn('⚠ 業務ツールは ' + (m.name || t2) + 'さんを表示中です。この録音は ' + (name || tel) + 'さんの分として保存します'); return; }
     }
     tel = t2; name = m.name || ''; via = m.via || ''; whoWarn(''); lastWhoAt = Date.now();
+    personMoved();   // 12/14：マイク失敗・準備中に人が変わった → ①は次の人用に戻し、「📴 切るだけ」だけ3分残す
     $('#who').innerHTML = esc(name || '（氏名なし）') + '<small>' + esc(tel.replace(/^(\d{3})(\d{4})(\d+)$/, '$1-$2-$3')) + '</small>';
   });
   window.addEventListener('hashchange', function(){
@@ -955,7 +1032,9 @@
       else { PEND_HASH = true; return; }
     }
     var q2 = new URLSearchParams(location.hash.slice(1));
+    if (tel && !(q2.get('tel') || '').replace(/[^0-9]/g, '')) return;   // 12/14 社長指示：電話番号が空の hashchange では、いま出している人を消さない
     tel = (q2.get('tel') || '').replace(/[^0-9]/g, ''); name = q2.get('name') || ''; via = q2.get('via') || ''; lastWhoAt = tel ? Date.now() : 0;
+    personMoved();   // 12/14：同上（前の人の電話が残っていても切れるように）
     $('#who').innerHTML = esc(name || '（氏名なし）') + '<small>' + esc(tel ? tel.replace(/^(\d{3})(\d{4})(\d+)$/, '$1-$2-$3') : '電話番号なし') + '</small>';
     full = ''; chunks = []; $('#live').textContent = ''; $('#after').innerHTML = '';   // 前の人のカード（SMS・記録中）は残すが、1行にたたむ
     foldOld(); stepShow(q2.get('step'));
